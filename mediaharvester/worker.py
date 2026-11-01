@@ -11,6 +11,18 @@ from .security import validate_url
 from .config import executable
 from .processes import attach_job,release_job
 
+
+def fragment_connections(job):
+    # yt-dlp applies its rate limit per fragment worker.
+    return 1 if job.get('rate') else max(1,min(16,int(job.get('connections',4))))
+
+
+def postprocess_event(data,audio=False):
+    processor=data.get('postprocessor','')
+    merging=processor in ('Merger','FFmpegMerger')
+    return {'state':'MERGING' if merging else 'POSTPROCESSING','speed':0,
+            'phase':'音视频合并' if merging else '转换音频' if audio else '整理媒体文件'}
+
 class QuietLogger:
     def debug(self, message, **kwargs): pass
     def info(self, message, **kwargs): pass
@@ -65,19 +77,28 @@ def _run_job(job, cancel, progress=None, timeout=180):
                                 stderr=subprocess.DEVNULL, creationflags=flags,start_new_session=os.name!='nt')
         attach_job(proc)
         start, offset = time.monotonic(), 0
+        def consume_events():
+            nonlocal offset
+            if not events.exists() or not progress: return
+            latest={}
+            with events.open('r',encoding='utf-8') as stream:
+                stream.seek(offset)
+                while True:
+                    position=stream.tell(); line=stream.readline()
+                    if not line or not line.endswith('\n'):
+                        offset=position; break
+                    offset=stream.tell()
+                    try: latest.update(json.loads(line))
+                    except ValueError: continue
+            if latest: progress(latest)
         try:
             while proc.poll() is None:
                 if cancel.wait(.15):
                     raise InterruptedError('任务已暂停')
                 if timeout and time.monotonic()-start>timeout:
                     raise TimeoutError('解析超时')
-                if events.exists() and progress:
-                    with events.open('r',encoding='utf-8') as stream:
-                        stream.seek(offset)
-                        for line in stream:
-                            try: progress(json.loads(line))
-                            except ValueError: pass
-                        offset=stream.tell()
+                consume_events()
+            consume_events()
             if not result.exists():
                 raise RuntimeError('媒体引擎异常退出')
             payload=json.loads(result.read_text('utf-8'))
@@ -107,13 +128,19 @@ def worker_main():
                     stream.write(json.dumps(data)+'\n')
             track_bytes={}
             expected=[0]
+            last_emit=[0.0]
             def hook(d):
                 info_dict=d.get('info_dict') or {}
                 phase='音频轨' if info_dict.get('vcodec')=='none' else '视频轨' if info_dict.get('acodec')=='none' else '媒体'
                 track_bytes[d.get('filename','media')]=d.get('downloaded_bytes',0)
+                now=time.monotonic()
+                if d.get('status')!='finished' and now-last_emit[0]<.25: return
+                last_emit[0]=now
+                if d.get('fragment_count'):
+                    phase+=f' · 分片 {d.get("fragment_index",0)}/{d["fragment_count"]}'
                 total=expected[0] or (d.get('total_bytes') or d.get('total_bytes_estimate') or 0 if '+' not in job.get('selector','') else 0)
                 emit({'downloaded':sum(track_bytes.values()), 'total':total,
-                      'speed':d.get('speed') or 0, 'state':'DOWNLOADING','phase':phase})
+                      'speed':0 if d.get('status')=='finished' else d.get('speed') or 0, 'state':'DOWNLOADING','phase':phase})
             opts=dict(quiet=True,logger=QuietLogger(),socket_timeout=20, proxy=proxy.url,
                       impersonate=ImpersonateTarget(client='chrome'),
                       retries=0,fragment_retries=0, playlistend=100, enable_file_urls=False,
@@ -138,7 +165,8 @@ def worker_main():
             if job['action']=='download':
                 opts.update(format=job['selector'],outtmpl=str(Path(job['temp'])/'media.%(ext)s'),
                             continuedl=True, noplaylist=True,progress_hooks=[hook],
-                            postprocessor_hooks=[lambda d:emit({'state':'MERGING','phase':'转换音频' if job.get('audio') else '合并 / 后处理'})],
+                            concurrent_fragment_downloads=fragment_connections(job),
+                            postprocessor_hooks=[lambda d:emit(postprocess_event(d,bool(job.get('audio'))))],
                             ratelimit=job.get('rate') or None, writesubtitles=job.get('subtitles',False),
                             writethumbnail=job.get('thumbnail',False), merge_output_format=job.get('container','mkv'))
                 if job.get('audio'):
@@ -198,6 +226,9 @@ def worker_main():
                         emit({'state':'DOWNLOADING','downloaded':0,'total':0,'speed':0})
                     ydl.process_ie_result(info, download=True)
                     paths=[str(p) for p in temp.glob('media.*') if p.suffix in ('.mp4','.webm','.mkv','.m4a','.mp3','.opus','.ogg','.flac','.wav')]
+                    if len(paths)==1:
+                        from .resume import save_ready_media
+                        save_ready_media(temp,job,paths)
                     payload={'files':paths}
                 else:
                     from .cookies import remove_secrets

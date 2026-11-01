@@ -4,6 +4,42 @@ import os
 import time
 
 
+def ready_signature(job):
+    return {key:job.get(key,'') for key in ('identity','selector','audio','container')}
+
+
+def save_ready_media(temp,job,files):
+    """A closed engine output can be verified/published after pause without downloading again."""
+    entries=[]
+    for filename in files:
+        from pathlib import Path
+        path=Path(filename)
+        if path.resolve().parent!=temp.resolve(): raise ValueError('媒体输出不在任务目录内')
+        with path.open('r+b') as stream: os.fsync(stream.fileno())
+        entries.append({'name':path.name,'size':path.stat().st_size})
+    pending=temp/'ready.tmp'
+    with pending.open('w',encoding='utf-8') as stream:
+        json.dump({'signature':ready_signature(job),'files':entries},stream)
+        stream.flush(); os.fsync(stream.fileno())
+    os.replace(pending,temp/'ready.json')
+
+
+def load_ready_media(temp,job):
+    try:
+        saved=json.loads((temp/'ready.json').read_text('utf-8'))
+        if saved['signature']!=ready_signature(job) or len(saved['files'])!=1: return None
+        entry=saved['files'][0]; path=temp/entry['name']
+        if path.resolve().parent!=temp.resolve() or not path.is_file(): return None
+        if not entry['size'] or path.stat().st_size!=entry['size']: return None
+        return {'files':[str(path)]}
+    except OSError as exc:
+        from .storage import storage_failure
+        if storage_failure(exc): raise
+        return None
+    except (ValueError,KeyError,TypeError):
+        return None
+
+
 def prepare_resume(temp, identity, formats, multi=False):
     path = temp / 'resume-proof.json'
     try:

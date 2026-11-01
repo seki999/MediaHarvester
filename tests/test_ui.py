@@ -118,3 +118,28 @@ def test_bulk_selection_and_copy_task_urls(tmp_path,monkeypatch):
         QTimer.singleShot(5000,app.quit)
         app.exec()
         assert window.closed
+
+
+def test_task_status_and_unknown_size_progress(tmp_path,monkeypatch):
+    from mediaharvester.models import Task,State
+    monkeypatch.setenv('QT_QPA_PLATFORM','offscreen')
+    app=QApplication.instance() or QApplication([])
+    settings=Settings(tmp_path/'settings.json')
+    repo=Repository(tmp_path/'db'); manager=DownloadManager(repo,settings.values)
+    task=Task(asdict(Media('https://example.com/v','','Video','video','mp4')),str(tmp_path),state=State.PAUSED,downloaded=123456,phase='视频轨')
+    manager.tasks[task.id]=task; repo.save(task)
+    window=Window(manager,settings)
+    try:
+        window.nav.setCurrentRow(2); window.refresh()
+        assert window.tasks.item(0,2).text()=='已暂停（上次：视频轨）'
+        assert '已下载' in window.tasks.cellWidget(0,3).format()
+        task.state=State.PAUSING; window.refresh()
+        assert '正在暂停' in window.tasks.item(0,2).text()
+        task.state=State.COMPLETED; task.phase='合并 / 后处理'; window.refresh()
+        assert window.tasks.item(0,2).text()=='已完成'
+        task.state=State.MERGING; window.refresh()
+        assert window.tasks.cellWidget(0,3).maximum()==0
+    finally:
+        task.state=State.PAUSED
+        window.close(); QTimer.singleShot(5000,app.quit); app.exec()
+        assert window.closed

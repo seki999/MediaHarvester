@@ -11,10 +11,30 @@ class State(StrEnum):
     PAUSED='PAUSED'
     WAITING_RETRY='WAITING_RETRY'
     MERGING='MERGING'
+    POSTPROCESSING='POSTPROCESSING'
+    BLOCKED='BLOCKED'
     VERIFYING='VERIFYING'
     COMPLETED='COMPLETED'
     FAILED='FAILED'
     CANCELLED='CANCELLED'
+
+
+STATE_LABELS={
+    State.PENDING:'排队中',State.ANALYZING:'解析中',State.READY:'准备就绪',
+    State.DOWNLOADING:'下载中',State.PAUSING:'正在暂停（等待引擎退出）',State.PAUSED:'已暂停',
+    State.WAITING_RETRY:'等待重试',State.MERGING:'合并中',State.POSTPROCESSING:'后处理中',
+    State.VERIFYING:'校验中',State.COMPLETED:'已完成',State.FAILED:'失败',
+    State.CANCELLED:'已取消',State.BLOCKED:'等待磁盘恢复',
+}
+
+
+def task_status(task):
+    label=STATE_LABELS.get(task.state,str(task.state))
+    if task.state in (State.DOWNLOADING,State.MERGING,State.POSTPROCESSING,State.VERIFYING) and task.phase:
+        return label+' · '+task.phase
+    if task.state==State.PAUSED and task.phase:
+        return label+'（上次：'+task.phase+'）'
+    return label
 
 @dataclass
 class Media:

@@ -11,6 +11,7 @@ from .security import client
 from .files import publish, sha256, safe_name
 from .worker import run_job
 from .config import executable
+from .storage import storage_key
 
 log=logging.getLogger(__name__)
 TERMINAL={State.COMPLETED,State.CANCELLED}
@@ -88,24 +89,38 @@ class DownloadManager:
     def __init__(self, repository, settings, notify=lambda t:None):
         self.repo,self.settings,self.notify=repository,settings,notify
         self.lock=threading.RLock()
+        self.publish_lock=threading.Lock()
         self.tasks={t.id:t for t in repository.all()}
         self.running={}
+        self.blocked_directories=set()
         self.closed=False
         self.pool=ThreadPoolExecutor(max_workers=16,thread_name_prefix='download')
         for task in self.tasks.values():
+            if task.state==State.BLOCKED: self.blocked_directories.add(storage_key(task.directory))
             if task.cancel_requested and task.state!=State.COMPLETED:
                 task.state=State.CANCELLED; self.repo.save(task)
-            if task.state not in TERMINAL | {State.FAILED,State.PAUSED}:
+            if task.state not in TERMINAL | {State.FAILED,State.PAUSED,State.BLOCKED}:
                 task.state=State.PENDING if settings['auto_resume'] else State.PAUSED
                 task.speed=0
                 self.repo.save(task)
-            if task.state==State.COMPLETED and (not task.final or not Path(task.final).exists()):
-                task.state=State.FAILED
-                task.error='已完成文件不存在，请重试'
-                self.repo.save(task)
-            elif task.state==State.COMPLETED and task.total and Path(task.final).stat().st_size!=task.total:
-                task.state=State.FAILED; task.error='已完成文件长度改变，请手动检查后重试'
-                self.repo.save(task)
+            if task.state==State.COMPLETED:
+                from .storage import storage_failure
+                try:
+                    if not task.final or not Path(task.final).exists():
+                        if not Path(task.directory).exists():
+                            task.state=State.BLOCKED; task.error='下载磁盘未连接，请重新连接后点继续'
+                            self.blocked_directories.add(storage_key(task.directory))
+                        else:
+                            task.state=State.FAILED; task.error='已完成文件不存在，请检查是否被移动或删除'
+                        self.repo.save(task)
+                    elif task.total and Path(task.final).stat().st_size!=task.total:
+                        task.state=State.FAILED; task.error='已完成文件长度改变，请手动检查后重试'
+                        self.repo.save(task)
+                except OSError as exc:
+                    if not storage_failure(exc): raise
+                    task.state=State.BLOCKED; task.speed=0
+                    task.error='下载磁盘不可用或文件系统错误，请检查磁盘后点继续'
+                    self.blocked_directories.add(storage_key(task.directory)); self.repo.save(task)
         self.scheduler=threading.Thread(target=self._schedule,daemon=True)
         self.scheduler.start()
     def add(self, media, selector='',audio=''):
@@ -120,6 +135,8 @@ class DownloadManager:
                 for task in list(self.tasks.values()):
                     if len(self.running)>=self.settings['concurrency']:
                         break
+                    if task.state==State.PENDING and storage_key(task.directory) in self.blocked_directories:
+                        task.state=State.BLOCKED; task.error='下载磁盘不可用，请重新连接后点继续'; self.save(task)
                     if task.state==State.PENDING and task.id not in self.running:
                         event=threading.Event()
                         self.running[task.id]=event
@@ -127,13 +144,28 @@ class DownloadManager:
             time.sleep(.2)
     def save(self, task):
         self.repo.save(task)
+    def block_storage(self,task,reason):
+        with self.lock:
+            self.blocked_directories.add(storage_key(task.directory))
+            for other in self.tasks.values():
+                if storage_key(other.directory)!=storage_key(task.directory) or other.state in TERMINAL | {State.PAUSED,State.FAILED}:
+                    continue
+                other.error='下载磁盘不可用或无法写入，请重新连接并检查空间、权限后点继续。'+reason
+                other.speed=0
+                if other.id in self.running and other.id!=task.id:
+                    other.state=State.PAUSING; self.running[other.id].set()
+                else: other.state=State.BLOCKED
+                self.save(other)
+            task.state=State.BLOCKED; task.speed=0
+            task.error='下载磁盘不可用或无法写入，请重新连接并检查空间、权限后点继续。'+reason
+            self.save(task)
     def _execute(self, task, cancel):
         temp=Path(task.directory)/'.mediaharvester'/task.id
         try:
-            temp.mkdir(parents=True,exist_ok=True)
             while True:
                 try:
                     if cancel.is_set(): raise InterruptedError()
+                    temp.mkdir(parents=True,exist_ok=True)
                     task.state=State.DOWNLOADING
                     task.error=''
                     self.save(task)
@@ -143,22 +175,28 @@ class DownloadManager:
                         import json
                         commit=json.loads(journal.read_text('utf-8'))
                         final=Path(commit['path'])
-                        if final.exists() and sha256(final)==commit['digest']:
+                        task.state=State.VERIFYING; task.phase='恢复完成记录，校验文件'; task.speed=0; self.save(task)
+                        if final.exists() and sha256(final,cancel)==commit['digest']:
                             task.final=str(final); task.digest=commit['digest']; task.state=State.COMPLETED
+                            task.downloaded=task.total=final.stat().st_size; task.speed=0; task.phase=''
                             self.save(task); return
                     if task.selector and task.media.get('formats'):
                         task.engine='yt-dlp'
                         if ('+' in task.selector or task.audio) and not executable('ffmpeg'):
                             raise ValueError('需要 FFmpeg；请安装并加入 PATH，或放到 tools 文件夹')
                         def progress(data):
-                            if cancel.is_set(): return
-                            for key in ('state','downloaded','total','speed','phase'):
-                                if key in data: setattr(task,key,data[key])
-                            self.save(task)
-                        result=run_job(dict(action='download',url=task.media['url'],selector=task.selector,referer=task.media.get('headers',{}).get('Referer',''),
+                            with self.lock:
+                                if cancel.is_set(): return
+                                for key in ('state','downloaded','total','speed','phase'):
+                                    if key in data: setattr(task,key,data[key])
+                                self.save(task)
+                        job=dict(action='download',url=task.media['url'],selector=task.selector,referer=task.media.get('headers',{}).get('Referer',''),
                                             identity=task.media['identity'],temp=str(temp),audio=task.audio,
                                             rate=self.settings['rate'],subtitles=self.settings['subtitles'],
-                                            thumbnail=self.settings['thumbnail'],cookie_file=self.settings.get('cookie_file',''),browser_cookie=task.media.get('auth',{}),auto_browser_cookies=self.settings.get('auto_browser_cookies',False),cookie_browser=self.settings.get('cookie_browser','auto'),container=self._container(task)),cancel,progress,timeout=0)
+                                            connections=self.settings['connections'],
+                                            thumbnail=self.settings['thumbnail'],cookie_file=self.settings.get('cookie_file',''),browser_cookie=task.media.get('auth',{}),auto_browser_cookies=self.settings.get('auto_browser_cookies',False),cookie_browser=self.settings.get('cookie_browser','auto'),container=self._container(task))
+                        from .resume import load_ready_media
+                        result=load_ready_media(temp,job) or run_job(job,cancel,progress,timeout=0)
                         if len(result['files'])!=1:
                             raise ValueError('媒体引擎没有产生唯一完整文件')
                         source=Path(result['files'][0])
@@ -183,6 +221,7 @@ class DownloadManager:
                             name=str(Path(name).with_suffix('.'+task.audio))
                     if cancel.is_set(): raise InterruptedError()
                     task.state=State.VERIFYING
+                    task.phase='检查媒体轨道与文件完整性'; task.speed=0
                     self.save(task)
                     if task.media['kind']=='image':
                         with Image.open(source) as image:
@@ -194,11 +233,13 @@ class DownloadManager:
                     elif task.media.get('ext')!='bin':
                         from .media import FFmpegManager
                         FFmpegManager().verify(source,cancel,'audio' if task.audio else task.media['kind'])
+                        if not task.audio and task.media['kind']=='video' and '+' in task.selector:
+                            FFmpegManager().verify(source,cancel,'audio')
                     if source.stat().st_size==0: raise ValueError('空文件')
                     task.digest=sha256(source,cancel)
                     # Deduplication and commit form one critical section: simultaneous
                     # tasks with identical bytes must not publish two files.
-                    with self.lock:
+                    with self.publish_lock:
                         if cancel.is_set(): raise InterruptedError()
                         if self.settings['deduplicate'] and task.media['kind']=='image':
                             duplicate=next((t for t in self.tasks.values() if t.id!=task.id and t.state==State.COMPLETED and t.digest==task.digest and Path(t.final).exists()),None)
@@ -208,24 +249,29 @@ class DownloadManager:
                                 task.final=self._commit(source,task,temp,name)
                         else:
                             task.final=self._commit(source,task,temp,name)
-                        task.state=State.COMPLETED; task.speed=0
+                        task.state=State.COMPLETED; task.speed=0; task.phase=''
                         task.downloaded=task.total=Path(task.final).stat().st_size
                         self.save(task)
                     self.notify(task)
                     break
                 except InterruptedError:
-                    if task.state!=State.CANCELLED: task.state=State.PAUSED
+                    if task.state!=State.CANCELLED:
+                        task.state=State.BLOCKED if storage_key(task.directory) in self.blocked_directories else State.PAUSED
                     task.speed=0; self.save(task); break
                 except Exception as exc:
                     task.speed=0
                     task.error=re.sub(r'https?://\S+','[URL]',str(exc))[:800]
                     log.warning('Task %s: %s',task.id,task.error)
+                    from .storage import storage_failure
+                    if storage_failure(exc):
+                        self.block_storage(task,task.error); break
                     task.attempts+=1
                     if isinstance(exc,(ValueError,RuntimeError)) or task.attempts>self.settings['retries']:
                         task.state=State.FAILED; self.save(task); break
                     task.state=State.WAITING_RETRY; self.save(task)
                     if cancel.wait(min(60,self.settings['retry_delay']*2**(task.attempts-1))):
-                        if task.state!=State.CANCELLED: task.state=State.PAUSED
+                        if task.state!=State.CANCELLED:
+                            task.state=State.BLOCKED if storage_key(task.directory) in self.blocked_directories else State.PAUSED
                         self.save(task); break
         finally:
             with self.lock:
@@ -269,6 +315,7 @@ class DownloadManager:
     def pause(self,id):
         with self.lock:
             task=self.tasks[id]
+            if task.state in TERMINAL | {State.FAILED,State.BLOCKED}: return
             if id in self.running:
                 task.state=State.PAUSING; self.running[id].set()
             elif task.state not in TERMINAL: task.state=State.PAUSED
@@ -277,7 +324,8 @@ class DownloadManager:
         with self.lock:
             task=self.tasks[id]
             if id not in self.running and task.state not in TERMINAL:
-                task.state=State.PENDING; task.attempts=0; self.save(task)
+                self.blocked_directories.discard(storage_key(task.directory))
+                task.state=State.PENDING; task.attempts=0; task.error=''; task.phase=''; self.save(task)
     def cancel(self,id):
         with self.lock:
             task=self.tasks[id]

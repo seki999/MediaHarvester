@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QList
     QCheckBox,QFormLayout,QFileDialog,QHeaderView,QAbstractItemView,QProgressBar,QSystemTrayIcon,
     QListWidgetItem,QMessageBox,QScrollArea)
 from .extractors import ExtractorRegistry,format_options
-from .models import State
+from .models import State,task_status
 from .config import DATA, executable
 from .security import client
 
@@ -367,6 +367,7 @@ class Window(QMainWindow):
         self.tasks.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tasks.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.tasks.setColumnWidth(0,240); self.tasks.setColumnWidth(3,150); self.tasks.setColumnWidth(7,300); self.tasks.hideColumn(8)
+        self.tasks.setColumnWidth(2,270)
         box.addWidget(self.tasks); return page
     def navigate(self,index):
         if index in (2,3,4,5,6):
@@ -403,19 +404,28 @@ class Window(QMainWindow):
             selected={self.tasks.item(i.row(),8).text() for i in self.tasks.selectionModel().selectedRows()}
             self.tasks.setRowCount(len(visible))
             for row,t in enumerate(visible):
-                values=[t.media['title'],t.media['kind']+' / '+t.engine,t.state+(' · '+t.phase if t.phase else ''),'',f'{size(t.downloaded)} / {size(t.total)}',
+                values=[t.media['title'],t.media['kind']+' / '+t.engine,task_status(t),'',f'{size(t.downloaded)} / {size(t.total)}',
                         size(t.speed)+'/s' if t.speed else '—',f'{max(0,t.total-t.downloaded)/t.speed:.0f} 秒' if t.speed and t.total else '未知',t.error,t.id]
                 for column,text in enumerate(values):
-                    cell=QTableWidgetItem(str(text)); cell.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsSelectable); self.tasks.setItem(row,column,cell)
+                    cell=QTableWidgetItem(str(text)); cell.setFlags(Qt.ItemFlag.ItemIsEnabled|Qt.ItemFlag.ItemIsSelectable)
+                    if column in (2,7): cell.setToolTip(str(text))
+                    self.tasks.setItem(row,column,cell)
                 bar=QProgressBar()
                 if t.state==State.COMPLETED: bar.setValue(100)
+                elif t.state in (State.MERGING,State.POSTPROCESSING,State.VERIFYING):
+                    bar.setRange(0,0)
+                elif not t.total:
+                    bar.setValue(0); bar.setFormat('已下载 '+size(t.downloaded) if t.downloaded else '等待数据')
                 elif t.total: bar.setValue(min(99,int(t.downloaded*100/t.total)))
-                else: bar.setRange(0,0) if t.state in (State.DOWNLOADING,State.MERGING) else bar.setValue(0)
                 self.tasks.setCellWidget(row,3,bar)
                 if t.id in selected:
                     self.tasks.selectionModel().select(self.tasks.model().index(row,0),self.tasks.selectionModel().SelectionFlag.Select|self.tasks.selectionModel().SelectionFlag.Rows)
-            active=sum(t.state in (State.DOWNLOADING,State.MERGING,State.VERIFYING) for t in tasks)
-            self.statusBar().showMessage(f'任务 {len(tasks)}  |  下载中 {active}  |  {size(sum(t.speed for t in tasks))}/s  |  {self.settings.values["directory"]}')
+            downloading=sum(t.state==State.DOWNLOADING for t in tasks)
+            processing=sum(t.state in (State.MERGING,State.POSTPROCESSING,State.VERIFYING) for t in tasks)
+            pausing=sum(t.state==State.PAUSING for t in tasks)
+            paused=sum(t.state==State.PAUSED for t in tasks)
+            blocked=sum(t.state==State.BLOCKED for t in tasks)
+            self.statusBar().showMessage(f'任务 {len(tasks)}  |  下载中 {downloading}  |  合并/校验 {processing}  |  正在暂停 {pausing}  |  已暂停 {paused}  |  等待磁盘 {blocked}  |  {size(sum(t.speed for t in tasks))}/s')
         self.dependencies.setText('FFmpeg: '+(executable('ffmpeg') or '未安装（合并 / 音频转换需要）')+'\naria2: '+(executable('aria2c') or '未安装，使用 httpx 可靠续传'))
 
     def create_settings(self):
