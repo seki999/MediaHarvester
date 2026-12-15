@@ -116,7 +116,7 @@ def test_ready_media_resumes_verification_without_engine(tmp_path,monkeypatch):
     manager.tasks[task.id]=task; repo.save(task)
     def unexpected(*args,**kwargs): raise AssertionError('download must not be restarted')
     monkeypatch.setattr('mediaharvester.download.run_job',unexpected)
-    monkeypatch.setattr('mediaharvester.media.FFmpegManager.verify',lambda *args:None)
+    monkeypatch.setattr('mediaharvester.media.FFmpegManager.probe',lambda *args:None)
     try:
         manager.resume(task.id)
         wait_for(lambda:task.state in (State.COMPLETED,State.FAILED))

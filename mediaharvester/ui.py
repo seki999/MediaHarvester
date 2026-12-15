@@ -426,7 +426,7 @@ class Window(QMainWindow):
             paused=sum(t.state==State.PAUSED for t in tasks)
             blocked=sum(t.state==State.BLOCKED for t in tasks)
             self.statusBar().showMessage(f'任务 {len(tasks)}  |  下载中 {downloading}  |  合并/校验 {processing}  |  正在暂停 {pausing}  |  已暂停 {paused}  |  等待磁盘 {blocked}  |  {size(sum(t.speed for t in tasks))}/s')
-        self.dependencies.setText('FFmpeg: '+(executable('ffmpeg') or '未安装（合并 / 音频转换需要）')+'\naria2: '+(executable('aria2c') or '未安装，使用 httpx 可靠续传'))
+        self.dependencies.setText('FFmpeg: '+(executable('ffmpeg') or '未安装（合并 / 视频和音频转换需要）')+'\naria2: '+(executable('aria2c') or '未安装，使用 httpx 可靠续传'))
 
     def create_settings(self):
         page=QWidget(); box=QVBoxLayout(page); form=QFormLayout(); self.setting_widgets={}
@@ -450,7 +450,7 @@ class Window(QMainWindow):
         directory=QPushButton('选择下载文件夹'); directory.clicked.connect(self.choose_directory); form.addRow('',directory)
         for key,label,options in [('cookie_browser','读取登录态的浏览器',['auto','chrome','edge','firefox','brave','vivaldi']),('theme','主题',['dark','light','system']),('language','语言',['zh_CN','en_US','ja_JP']),
                                   ('default_quality','默认画质',['best','lowest','2160','1440','1080','720','480','360']),
-                                  ('container','合并输出容器（编码不兼容时使用 MKV）',['mp4','mkv','webm']),
+                                  ('container','视频合并中间容器（最终保存为 MP4）',['mp4','mkv','webm']),
                                   ('naming','命名方式',['title','site','date'])]:
             widget=QComboBox(); widget.addItems(options); widget.setCurrentText(self.settings.values[key]); self.setting_widgets[key]=widget; form.addRow(label,widget)
         box.addLayout(form); save=QPushButton('保存设置'); save.clicked.connect(self.save_settings); box.addWidget(save)

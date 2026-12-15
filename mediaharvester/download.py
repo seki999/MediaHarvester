@@ -180,7 +180,10 @@ class DownloadManager:
                             task.final=str(final); task.digest=commit['digest']; task.state=State.COMPLETED
                             task.downloaded=task.total=final.stat().st_size; task.speed=0; task.phase=''
                             self.save(task); return
-                    if task.selector and task.media.get('formats'):
+                    extracted=bool(task.selector and task.media.get('formats'))
+                    separate_tracks=extracted and '+' in task.selector
+                    video=task.media['kind']=='video' and not task.audio
+                    if extracted:
                         task.engine='yt-dlp'
                         if ('+' in task.selector or task.audio) and not executable('ffmpeg'):
                             raise ValueError('需要 FFmpeg；请安装并加入 PATH，或放到 tools 文件夹')
@@ -203,7 +206,7 @@ class DownloadManager:
                         title=safe_name(task.media['title'])
                         if self.settings.get('naming')=='site': title=safe_name(task.media['source']+' - '+title)
                         elif self.settings.get('naming')=='date': title=time.strftime('%Y-%m-%d')+' - '+title
-                        name=title if title.lower().endswith(source.suffix.lower()) else title+source.suffix
+                        name=title if video or title.lower().endswith(source.suffix.lower()) else title+source.suffix
                     else:
                         if executable('aria2c') and task.media['kind']!='image':
                             from .aria2 import Aria2Backend
@@ -213,13 +216,27 @@ class DownloadManager:
                             task.engine='httpx'
                             source=HttpBackend().download(task,temp,cancel,lambda:self.save(task),self.settings)
                         name=safe_name(task.media['title'])
-                        if '.' not in name: name+='.'+task.media['ext']
+                        if not video and '.' not in name: name+='.'+task.media['ext']
                         if task.audio:
                             from .media import FFmpegManager
                             task.state=State.MERGING; task.phase='转换音频'; self.save(task)
                             source=FFmpegManager().convert_audio(source,temp,task.audio,cancel)
                             name=str(Path(name).with_suffix('.'+task.audio))
                     if cancel.is_set(): raise InterruptedError()
+                    original=None
+                    if video:
+                        from .media import FFmpegManager, mp4_name
+                        ff=FFmpegManager()
+                        extension=source.suffix.lower()
+                        if not extracted:
+                            extension='.'+str(task.media.get('ext') or '').lower().lstrip('.')
+                        task.state=State.VERIFYING; task.phase='识别视频格式'; task.speed=0; self.save(task)
+                        encoding=ff.video_conversion(source,extension,cancel)
+                        if encoding is not None:
+                            task.state=State.POSTPROCESSING; task.phase='转换为 MP4'; self.save(task)
+                            original=source
+                            source=ff.convert_video(source,temp,encoding,cancel,require_audio=separate_tracks)
+                        name=mp4_name(name,extension)
                     task.state=State.VERIFYING
                     task.phase='检查媒体轨道与文件完整性'; task.speed=0
                     self.save(task)
@@ -230,11 +247,12 @@ class DownloadManager:
                         if extension:
                             task.media['ext']=extension
                             name=str(Path(name).with_suffix('.'+extension))
+                    elif video:
+                        if original is not None: ff.verify(source,cancel,'video')
+                        if separate_tracks: ff.verify(source,cancel,'audio')
                     elif task.media.get('ext')!='bin':
                         from .media import FFmpegManager
                         FFmpegManager().verify(source,cancel,'audio' if task.audio else task.media['kind'])
-                        if not task.audio and task.media['kind']=='video' and '+' in task.selector:
-                            FFmpegManager().verify(source,cancel,'audio')
                     if source.stat().st_size==0: raise ValueError('空文件')
                     task.digest=sha256(source,cancel)
                     # Deduplication and commit form one critical section: simultaneous
@@ -252,6 +270,11 @@ class DownloadManager:
                         task.state=State.COMPLETED; task.speed=0; task.phase=''
                         task.downloaded=task.total=Path(task.final).stat().st_size
                         self.save(task)
+                    # If post-processing failed or was paused, keep the original
+                    # temp payload for retry. Remove it only after durable publish.
+                    if original is not None and original.parent==temp:
+                        try: original.unlink(missing_ok=True)
+                        except OSError: log.warning('Could not clean up source for task %s',task.id)
                     self.notify(task)
                     break
                 except InterruptedError:
